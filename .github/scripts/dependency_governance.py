@@ -1588,24 +1588,63 @@ def request_dependabot_refresh(
     def marker(command: str) -> str:
         return f"{OWNER_REFRESH_MARKER}{head_sha}:{assessment.base_sha}:{command} -->"
 
+    def owner_signed(item: dict[str, Any]) -> bool:
+        user = item.get("user") or {}
+        return (
+            isinstance(user, dict)
+            and user.get("login") == config["ownerApprovalLogin"]
+            and user.get("id") == config["ownerApprovalUserId"]
+            and item.get("performed_via_github_app") is None
+        )
+
     def matching(command: str) -> list[dict[str, Any]]:
         return [
             item for item in comments
-            if marker(command) in str(item.get("body") or "")
-            and (item.get("user") or {}).get("login") == config["ownerApprovalLogin"]
-            and (item.get("user") or {}).get("id") == config["ownerApprovalUserId"]
-            and item.get("performed_via_github_app") is None
+            if isinstance(item, dict)
+            and marker(command) in str(item.get("body") or "")
+            and owner_signed(item)
         ]
+
+    def executable_comment(command: str, audit: dict[str, Any]) -> dict[str, Any] | None:
+        """Bind a *standalone* bot command to the prior exact-source audit receipt."""
+        audit_id = audit.get("id")
+        if type(audit_id) is not int or audit_id <= 0:
+            raise GovernanceError("Dependabot refresh marker lacks a valid GitHub comment ID")
+        candidates = [
+            item for item in comments
+            if isinstance(item, dict)
+            and owner_signed(item)
+            and item.get("body") == f"@dependabot {command}"
+            and type(item.get("id")) is int
+            and item["id"] > audit_id
+        ]
+        if len(candidates) > 1:
+            raise GovernanceError("ambiguous owner-authenticated Dependabot standalone commands")
+        return candidates[0] if candidates else None
 
     rebases, recreates = matching("rebase"), matching("recreate")
     if len(rebases) > 1 or len(recreates) > 1:
         raise GovernanceError("ambiguous owner-authenticated Dependabot refresh markers")
 
+    issue_path = f"/issues/{number}/comments"
+
+    def ensure_command(command: str, audit: dict[str, Any]) -> dict[str, Any] | None:
+        """Recover marker-only partial writes, without replaying a recorded command."""
+        existing = executable_comment(command, audit)
+        if existing is None:
+            owner_api.post(issue_path, {"body": f"@dependabot {command}"})
+        return existing
+
     # A derived lock-publisher commit must be discarded by native recreate;
     # only an untouched signed source can safely receive the initial rebase.
     command = "recreate" if published_pip else "rebase"
     if command == "rebase" and rebases:
-        raw = rebases[0].get("created_at")
+        executed = ensure_command("rebase", rebases[0])
+        if executed is None:
+            # A partial write was repaired; the observation lease starts with
+            # the actual executable command, not the earlier audit receipt.
+            return True
+        raw = executed.get("created_at")
         try:
             issued = datetime.fromisoformat(raw.replace("Z", "+00:00")) if isinstance(raw, str) else None
         except ValueError:
@@ -1616,6 +1655,7 @@ def request_dependabot_refresh(
             return True
         command = "recreate"
     if (command == "recreate" and recreates) or (command == "rebase" and rebases):
+        ensure_command(command, (recreates if command == "recreate" else rebases)[0])
         return True
 
     purpose = (
@@ -1625,15 +1665,19 @@ def request_dependabot_refresh(
         "This stale signed Dependabot source requires regeneration on accepted main. Native "
         "recreate is permitted only after a verified rebase lease expired without a new head."
     )
+    # Metadata must NOT share the executable comment. A combined command plus
+    # tracking HTML/text is silently ignored by Dependabot; a bare standalone
+    # command is acknowledged by the bot. Persist the marker first so a
+    # mid-flight failure can be recovered without repeated audit receipts.
     owner_api.post(
-        f"/issues/{number}/comments",
+        issue_path,
         {"body": (
-            f"@dependabot {command}\n\n"
             f"{marker(command)}\n"
             f"{purpose} Every replacement requires new signed provenance and exact-head CI, "
             "extended, security, docs and owner approval. No ref mutation or gate bypass."
         )},
     )
+    owner_api.post(issue_path, {"body": f"@dependabot {command}"})
     return True
 
 
