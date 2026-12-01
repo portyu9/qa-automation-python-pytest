@@ -7,28 +7,28 @@
   },
   "source": {
     "path": "requirements.txt",
-    "gitBlob": "c34555c9c8db2721d171e7726e810ec8ad8f2d4f"
+    "gitBlob": "831608ed7858b1702beb16997b9ce9830787bfa3"
   },
   "locks": [
     {
       "python": "3.11",
       "path": "requirements-lock/python-3.11.txt",
-      "gitBlob": "8773bb80d94a6d883a5df1274f8710ebba9ecd6b"
+      "gitBlob": "22c5fe4feeefd415f72ba93670235607bcd1599b"
     },
     {
       "python": "3.12",
       "path": "requirements-lock/python-3.12.txt",
-      "gitBlob": "1db31c8236bc8ac2f832923078d49a9c863e72d2"
+      "gitBlob": "b58ba001310475fc5aefb16b11356ef566d8f8a3"
     },
     {
       "python": "3.13",
       "path": "requirements-lock/python-3.13.txt",
-      "gitBlob": "d55a2052db7da0e960487bf84b1a18f5fc531062"
+      "gitBlob": "ace9edff35e9a0b15632efaf3e5d20848baeddc6"
     },
     {
       "python": "3.14",
       "path": "requirements-lock/python-3.14.txt",
-      "gitBlob": "137e1ee0f76f7729f08b3304f3174454ef6a201a"
+      "gitBlob": "5ffecafe770e1cf57a0d41934e738b49c2a69b86"
     }
   ]
 }
