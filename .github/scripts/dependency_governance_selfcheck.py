@@ -448,9 +448,11 @@ class DependencyGovernanceTests(unittest.TestCase):
         )
         refresh_owner = OwnerApi(CONFIG["ownerApprovalLogin"], CONFIG["ownerApprovalUserId"])
         self.assertTrue(request_dependabot_refresh(refresh_owner, stale, CONFIG))
-        self.assertIn("@dependabot rebase", refresh_owner.comments[0]["body"])
+        self.assertIn("dependency-owner-refresh", refresh_owner.comments[0]["body"])
+        self.assertNotIn("@dependabot", refresh_owner.comments[0]["body"])
+        self.assertEqual(refresh_owner.comments[1]["body"], "@dependabot rebase")
         self.assertTrue(request_dependabot_refresh(refresh_owner, stale, CONFIG))
-        self.assertEqual(len(refresh_owner.comments), 1)
+        self.assertEqual(len(refresh_owner.comments), 2)
 
         published = Assessment(
             pull=pull,
@@ -476,10 +478,11 @@ class DependencyGovernanceTests(unittest.TestCase):
         )
         recreate_owner = OwnerApi(CONFIG["ownerApprovalLogin"], CONFIG["ownerApprovalUserId"])
         self.assertTrue(request_dependabot_refresh(recreate_owner, published, CONFIG))
-        self.assertIn("@dependabot recreate", recreate_owner.comments[0]["body"])
         self.assertIn("trusted publisher", recreate_owner.comments[0]["body"])
+        self.assertNotIn("@dependabot", recreate_owner.comments[0]["body"])
+        self.assertEqual(recreate_owner.comments[1]["body"], "@dependabot recreate")
         self.assertTrue(request_dependabot_refresh(recreate_owner, published, CONFIG))
-        self.assertEqual(len(recreate_owner.comments), 1)
+        self.assertEqual(len(recreate_owner.comments), 2)
 
     def test_owner_refresh_escalates_expired_native_rebase_once_without_bypassing_provenance(self) -> None:
         _, head, pull, commit = canonical_fixture()
@@ -498,26 +501,28 @@ class DependencyGovernanceTests(unittest.TestCase):
         lease = timedelta(minutes=CONFIG["nativeRefreshEscalationMinutes"])
         owner = OwnerApi(CONFIG["ownerApprovalLogin"], CONFIG["ownerApprovalUserId"])
         self.assertTrue(request_dependabot_refresh(owner, stale, CONFIG, observed_at=start))
-        self.assertEqual(len(owner.comments), 1)
-        self.assertTrue(owner.comments[0]["body"].startswith("@dependabot rebase\n"))
-        owner.comments[0]["created_at"] = start.isoformat()
+        self.assertEqual(len(owner.comments), 2)
+        self.assertTrue(owner.comments[0]["body"].startswith("<!-- dependency-owner-refresh"))
+        self.assertEqual(owner.comments[1]["body"], "@dependabot rebase")
+        owner.comments[1]["created_at"] = start.isoformat()
         request_dependabot_refresh(
             owner, stale, CONFIG, observed_at=start + lease - timedelta(microseconds=1)
         )
-        self.assertEqual(len(owner.comments), 1)
-        request_dependabot_refresh(owner, stale, CONFIG, observed_at=start + lease)
         self.assertEqual(len(owner.comments), 2)
-        self.assertTrue(owner.comments[1]["body"].startswith("@dependabot recreate\n"))
-        self.assertIn(head, owner.comments[1]["body"])
+        request_dependabot_refresh(owner, stale, CONFIG, observed_at=start + lease)
+        self.assertEqual(len(owner.comments), 4)
+        self.assertTrue(owner.comments[2]["body"].startswith("<!-- dependency-owner-refresh"))
+        self.assertEqual(owner.comments[3]["body"], "@dependabot recreate")
+        self.assertIn(head, owner.comments[2]["body"])
         request_dependabot_refresh(owner, stale, CONFIG, observed_at=start + timedelta(days=1))
-        self.assertEqual(len(owner.comments), 2, "one recreate per exact source")
+        self.assertEqual(len(owner.comments), 4, "one recreate per exact source")
 
         for invalid_stamp in ("invalid", "2100-01-01T00:00:00Z"):
             unknown = OwnerApi()
             request_dependabot_refresh(unknown, stale, CONFIG, observed_at=start)
-            unknown.comments[0]["created_at"] = invalid_stamp
+            unknown.comments[1]["created_at"] = invalid_stamp
             request_dependabot_refresh(unknown, stale, CONFIG, observed_at=start + lease)
-            self.assertEqual(len(unknown.comments), 1)
+            self.assertEqual(len(unknown.comments), 2)
         imposter = OwnerApi()
         imposter.comments.append({
             "body": owner.comments[0]["body"],
@@ -525,18 +530,75 @@ class DependencyGovernanceTests(unittest.TestCase):
             "user": {"login": "attacker", "id": 12},
         })
         request_dependabot_refresh(imposter, stale, CONFIG, observed_at=start + lease)
-        self.assertTrue(imposter.comments[-1]["body"].startswith("@dependabot rebase\n"))
-        self.assertEqual(len(imposter.comments), 2)
+        self.assertEqual(imposter.comments[-1]["body"], "@dependabot rebase")
+        self.assertEqual(len(imposter.comments), 3)
 
         stale.pull["head"]["sha"] = "d" * 40
         request_dependabot_refresh(owner, stale, CONFIG, observed_at=start + lease)
-        self.assertEqual(len(owner.comments), 3)
-        self.assertTrue(owner.comments[-1]["body"].startswith("@dependabot rebase\n"))
+        self.assertEqual(len(owner.comments), 6)
+        self.assertEqual(owner.comments[-1]["body"], "@dependabot rebase")
         with self.assertRaises(GovernanceError):
             request_dependabot_refresh(owner, stale, CONFIG, observed_at=datetime(2026, 10, 4, 12))
         blocked = copy.deepcopy(stale)
         blocked.provenance["reasons"].append("unverified bot metadata")
         self.assertFalse(request_dependabot_refresh(owner, blocked, CONFIG, observed_at=start))
+
+    def test_refresh_recovers_marker_only_write_and_never_replays_executable_command(self) -> None:
+        _, _, pull, commit = canonical_fixture()
+        stale = Assessment(
+            pull=pull,
+            base_sha="c" * 40,
+            files=[{"filename": ".github/workflows/ci.yml"}],
+            ecosystem="github-actions",
+            provenance={"eligible": False, "reasons": [
+                "PR is not rebased directly on the current base branch head"
+            ], "commit": commit},
+            metadata={"eligible": True, "reasons": [], "metadata": []},
+            semantic={"eligible": True, "reasons": [], "changes": []},
+            qualification=None,
+        )
+
+        class FailCommandOnce(OwnerApi):
+            fail_once = True
+
+            def post(self, path: str, payload: dict) -> dict:
+                if payload.get("body") == "@dependabot rebase" and self.fail_once:
+                    self.fail_once = False
+                    raise GovernanceError("temporary GitHub comment POST failure")
+                return super().post(path, payload)
+
+        owner = FailCommandOnce()
+        with self.assertRaisesRegex(GovernanceError, "temporary GitHub comment"):
+            request_dependabot_refresh(owner, stale, CONFIG)
+        self.assertEqual(len(owner.comments), 1)
+        self.assertIn("dependency-owner-refresh", owner.comments[0]["body"])
+        request_dependabot_refresh(owner, stale, CONFIG)
+        self.assertEqual([c["body"] for c in owner.comments[1:]], ["@dependabot rebase"])
+        request_dependabot_refresh(owner, stale, CONFIG)
+        self.assertEqual(len(owner.comments), 2)
+
+        # Legacy inline commands were audited but never acknowledged by Dependabot.
+        # One exact bare comment repairs them without another metadata marker.
+        legacy = OwnerApi()
+        legacy.comments.append({
+            "id": 1,
+            "body": "@dependabot rebase\\n\\n<!-- dependency-owner-refresh:v1:"
+                    + pull["head"]["sha"] + ":" + stale.base_sha + ":rebase -->",
+            "user": dict(legacy.identity),
+        })
+        request_dependabot_refresh(legacy, stale, CONFIG)
+        self.assertEqual(legacy.comments[-1]["body"], "@dependabot rebase")
+        self.assertEqual(len(legacy.comments), 2)
+
+        # An unrelated old standalone command before this exact marker
+        # must not suppress a new command for the current head.
+        prior = OwnerApi()
+        prior.post("/issues/54/comments", {"body": "@dependabot rebase"})
+        request_dependabot_refresh(prior, stale, CONFIG)
+        self.assertEqual(prior.comments[-1]["body"], "@dependabot rebase")
+        self.assertEqual(len(prior.comments), 3)
+        request_dependabot_refresh(prior, stale, CONFIG)
+        self.assertEqual(len(prior.comments), 3)
 
     def test_version_comparison_treats_zero_minor_as_breaking_risk(self) -> None:
         self.assertEqual(compare_versions("7.0.1", "7.0.2"), "patch")
