@@ -22,8 +22,8 @@ on:
       - '.github/workflows/dependency-governance.yml'
       - '.github/workflows/dependency-locks.yml'
       - '.github/workflows/dependency-lock-publisher.yml'
-  pull_request_target:
-    types: [opened, reopened, synchronize, ready_for_review, labeled, unlabeled]
+  # GitHub blocks pull_request_target for public repositories by default.
+  # Privileged reconciliation remains on trusted workflow_run and schedule.
   workflow_run:
     workflows: [ci, extended, security, docs, dependency-locks, dependency-lock-publisher]
     types: [completed]
