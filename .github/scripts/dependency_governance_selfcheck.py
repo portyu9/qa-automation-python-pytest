@@ -1435,7 +1435,7 @@ class DependencyGovernanceTests(unittest.TestCase):
         ).read_text(encoding="utf-8")
         self.assertIn("push:", workflow)
         self.assertIn("branches: [main]", workflow)
-        self.assertIn("pull_request_target:", workflow)
+        self.assertNotRegex(workflow, r"(?m)^  pull_request_target:\s*$")
         self.assertIn("workflow_run:", workflow)
         self.assertIn("workflows: [ci, extended, security, docs, dependency-locks, dependency-lock-publisher]", workflow)
         self.assertIn("schedule:", workflow)
