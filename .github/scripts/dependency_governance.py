@@ -12,7 +12,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable
@@ -23,6 +23,8 @@ PAGE_SIZE = 100
 TRANSIENT_GET_ATTEMPTS = 3
 TRANSIENT_GET_DELAY_SECONDS = 0.25
 TRANSIENT_GET_STATUSES = frozenset({500, 502, 503, 504})
+MERGE_COLLISION_POLL_ATTEMPTS = 6
+MERGE_COLLISION_POLL_INTERVAL_SECONDS = 2.0
 SAFE_TERMINAL_CONCLUSIONS = {"success", "neutral", "skipped"}
 ACTION_LINE = re.compile(
     r"^(?P<prefix>\s*(?:-\s+)?uses:\s+)"
@@ -51,6 +53,19 @@ _QUALIFICATION_WAIT_STATES = frozenset(
 
 class GovernanceError(RuntimeError):
     """Operational/configuration failure: the workflow should fail."""
+
+
+class GitHubHttpError(GovernanceError):
+    """Preserve the HTTP status and parsed API message without replaying writes."""
+
+    def __init__(self, method: str, url: str, status: int, detail: str):
+        super().__init__(f"GitHub API {method} {url} failed ({status}): {detail}")
+        self.status = status
+        try:
+            parsed = json.loads(detail)
+        except json.JSONDecodeError:
+            parsed = None
+        self.api_message = parsed.get("message") if isinstance(parsed, dict) else None
 
 
 class PolicyBlock(RuntimeError):
@@ -282,9 +297,7 @@ class GitHubApi:
                 ):
                     time.sleep(TRANSIENT_GET_DELAY_SECONDS * (attempt + 1))
                     continue
-                raise GovernanceError(
-                    f"GitHub API {method} {url} failed ({exc.code}): {detail}"
-                ) from exc
+                raise GitHubHttpError(method, url, exc.code, detail) from exc
             except OSError as exc:
                 raise GovernanceError(f"GitHub API {method} {url} failed: {exc}") from exc
         if not raw:
@@ -1874,6 +1887,54 @@ def wait_for_exact_head_qualification_dispatches(
     return current
 
 
+def observe_exact_merge_collision(
+    api: GitHubApi,
+    assessment: Assessment,
+    config: dict[str, Any],
+) -> dict[str, Any]:
+    """Read back the same qualified PR; never replay the ambiguous merge write."""
+    number = assessment.pull["number"]
+    expected_head = (assessment.pull.get("head") or {}).get("sha")
+    if not isinstance(expected_head, str) or not re.fullmatch(r"[0-9a-f]{40}", expected_head):
+        raise GovernanceError("merge collision has no canonical qualified head")
+    for attempt in range(MERGE_COLLISION_POLL_ATTEMPTS):
+        observed = api.get(f"/pulls/{number}")
+        if not isinstance(observed, dict):
+            raise GovernanceError("merge collision readback is not a pull request")
+        head = observed.get("head")
+        base = observed.get("base")
+        if (
+            type(observed.get("number")) is not int
+            or observed["number"] != number
+            or not isinstance(head, dict)
+            or head.get("sha") != expected_head
+            or not isinstance(base, dict)
+            or base.get("ref") != config["baseBranch"]
+            or not isinstance(head.get("repo"), dict)
+            or head["repo"].get("full_name") != api.repository
+            or not isinstance(base.get("repo"), dict)
+            or base["repo"].get("full_name") != api.repository
+        ):
+            raise GovernanceError("merge collision readback changed qualified subject")
+        if observed.get("state") == "closed":
+            merge_sha = observed.get("merge_commit_sha")
+            merged_at = observed.get("merged_at")
+            if (
+                observed.get("merged") is True
+                and isinstance(merge_sha, str)
+                and re.fullmatch(r"[0-9a-f]{40}", merge_sha)
+                and isinstance(merged_at, str)
+                and merged_at
+            ):
+                return observed
+            raise GovernanceError("merge collision closed without exact merge evidence")
+        if observed.get("state") != "open" or observed.get("merged") is not False:
+            raise GovernanceError("merge collision readback has an invalid state")
+        if attempt + 1 < MERGE_COLLISION_POLL_ATTEMPTS:
+            time.sleep(MERGE_COLLISION_POLL_INTERVAL_SECONDS)
+    raise GovernanceError("merge collision did not settle to an exact merged PR within readback bound")
+
+
 def maybe_merge(
     api: GitHubApi,
     owner_api: GitHubApi | None,
@@ -1911,18 +1972,37 @@ def maybe_merge(
     ):
         raise GovernanceError("exact-head owner approval disappeared before merge")
 
-    result = api.put(
-        f"/pulls/{refreshed.pull['number']}/merge",
-        {
-            "merge_method": config["mergeMethod"],
-            "sha": (refreshed.pull.get("head") or {})["sha"],
-            "commit_title": refreshed.pull.get("title") or "Qualified dependency update",
-            "commit_message": (
-                "Qualified and merged by dependency governance after canonical provenance, "
-                "semantic-scope, exact-base, CI, extended, security, and documentation gates."
-            ),
-        },
-    )
+    try:
+        result = api.put(
+            f"/pulls/{refreshed.pull['number']}/merge",
+            {
+                "merge_method": config["mergeMethod"],
+                "sha": (refreshed.pull.get("head") or {})["sha"],
+                "commit_title": refreshed.pull.get("title") or "Qualified dependency update",
+                "commit_message": (
+                    "Qualified and merged by dependency governance after canonical provenance, "
+                    "semantic-scope, exact-base, CI, extended, security, and documentation gates."
+                ),
+            },
+        )
+    except GitHubHttpError as exc:
+        if exc.status != 405 or exc.api_message != "Merge already in progress":
+            raise
+        observed = observe_exact_merge_collision(api, refreshed, config)
+        print(
+            json.dumps(
+                {
+                    "decision": "observed-concurrent-exact-merge",
+                    "pr": observed["number"],
+                    "head": refreshed_head,
+                    "mergeCommit": observed["merge_commit_sha"],
+                },
+                sort_keys=True,
+            )
+        )
+        # The winning merge path owns post-merge dispatch; this observer must
+        # not replay merge writes or duplicate the winner's dispatches.
+        return True, replace(refreshed, pull=observed), []
     merged = bool(result and result.get("merged") is True)
     if not merged:
         raise GovernanceError(f"GitHub rejected exact-head merge: {result}")
