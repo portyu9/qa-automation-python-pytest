@@ -8,20 +8,24 @@ import unittest
 import urllib.error
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from dependency_governance import (
     ACTION_LINE,
     Assessment,
     GovernanceError,
     GitHubApi,
+    GitHubHttpError,
     PolicyBlock,
+    MERGE_COLLISION_POLL_ATTEMPTS,
     PUBLISHED_PIP_CONSUMED_PULL_WORKFLOW_PATHS,
     classify_ecosystem,
     compare_versions,
     ensure_owner_review_and_approval,
     event_pull_number,
     has_exact_owner_approval,
+    maybe_merge,
+    observe_exact_merge_collision,
     parse_dependabot_metadata,
     parse_positive_integer,
     published_pip_provenance,
@@ -1544,6 +1548,133 @@ class GovernanceGetRetryTests(unittest.TestCase):
             self.assertEqual(urlopen.call_count, 1)
             self.assertEqual(urlopen.call_args.args[0].get_method(), method)
             sleep.assert_not_called()
+
+
+class MergeCollisionTests(unittest.TestCase):
+    def setUp(self) -> None:
+        base_sha, self.head, pull, _ = canonical_fixture()
+        self.assessment = Assessment(
+            pull, base_sha, [], "pip",
+            {"eligible": True}, {"eligible": True}, {"eligible": True},
+            {"allSuccess": True},
+        )
+        self.api = MagicMock()
+        self.api.repository = "o/r"
+        self.owner = MagicMock()
+        self.merged = copy.deepcopy(pull)
+        self.merged.update(
+            state="closed",
+            merged=True,
+            merged_at="2026-12-05T18:52:49Z",
+            merge_commit_sha="c" * 40,
+        )
+        self.open = copy.deepcopy(pull)
+        self.open["merged"] = False
+
+    def test_exact_merge_readback_polls_without_replaying_write(self) -> None:
+        self.api.get.side_effect = [self.open, self.merged]
+        with patch("dependency_governance.time.sleep") as sleep:
+            result = observe_exact_merge_collision(self.api, self.assessment, CONFIG)
+        self.assertEqual(result, self.merged)
+        self.assertEqual(self.api.get.call_count, 2)
+        self.api.put.assert_not_called()
+        self.api.post.assert_not_called()
+        sleep.assert_called_once()
+
+    def test_unsettled_merge_is_not_reported_as_success(self) -> None:
+        self.api.get.return_value = self.open
+        with (
+            patch("dependency_governance.time.sleep") as sleep,
+            self.assertRaisesRegex(GovernanceError, "did not settle"),
+        ):
+            observe_exact_merge_collision(self.api, self.assessment, CONFIG)
+        self.assertEqual(self.api.get.call_count, MERGE_COLLISION_POLL_ATTEMPTS)
+        self.assertEqual(sleep.call_count, MERGE_COLLISION_POLL_ATTEMPTS - 1)
+        self.api.put.assert_not_called()
+
+    def test_closed_or_changed_subject_refuses_collision_recovery(self) -> None:
+        changes = [
+            {"number": 55},
+            {"head": {**self.merged["head"], "sha": "d" * 40}},
+            {"base": {**self.merged["base"], "ref": "other"}},
+            {"head": {**self.merged["head"], "repo": {"full_name": "other/r"}}},
+            {"merged": False},
+            {"merge_commit_sha": "invalid"},
+            {"merged_at": None},
+        ]
+        for change in changes:
+            with self.subTest(change=change):
+                self.api.reset_mock()
+                self.api.get.return_value = {**self.merged, **change}
+                with self.assertRaises(GovernanceError):
+                    observe_exact_merge_collision(self.api, self.assessment, CONFIG)
+                self.api.get.assert_called_once()
+                self.api.put.assert_not_called()
+
+    def test_concurrent_merge_is_observed_only_after_existing_gates(self) -> None:
+        self.api.put.side_effect = GitHubHttpError(
+            "PUT", "https://api.github.com/repos/o/r/pulls/54/merge", 405,
+            '{"message":"Merge already in progress"}',
+        )
+        self.api.get.return_value = self.merged
+        with (
+            patch("dependency_governance.ensure_owner_review_and_approval") as approve,
+            patch("dependency_governance.assess_pull", return_value=self.assessment),
+            patch("dependency_governance.verify_owner_identity") as identity,
+            patch("dependency_governance.has_exact_owner_approval", return_value=True) as exact,
+        ):
+            merged, observed, dispatches = maybe_merge(
+                self.api, self.owner, self.assessment, CONFIG, True
+            )
+        self.assertTrue(merged)
+        self.assertEqual(observed.pull, self.merged)
+        self.assertEqual(dispatches, [])
+        approve.assert_called_once()
+        identity.assert_called_once()
+        exact.assert_called_once()
+        self.api.put.assert_called_once()
+        self.assertEqual(self.api.put.call_args.args[1]["sha"], self.head)
+        self.api.post.assert_not_called()
+
+    def test_unrelated_http_errors_do_not_trigger_merge_readback(self) -> None:
+        for status, message in (
+            (405, "Required status check failed"),
+            (403, "Merge already in progress"),
+            (409, "Merge already in progress"),
+            (500, "Merge already in progress"),
+        ):
+            with self.subTest(status=status, message=message):
+                self.api.reset_mock()
+                self.api.put.side_effect = GitHubHttpError(
+                    "PUT", "https://api.github.com/repos/o/r/pulls/54/merge", status,
+                    json.dumps({"message": message}),
+                )
+                with (
+                    patch("dependency_governance.ensure_owner_review_and_approval"),
+                    patch("dependency_governance.assess_pull", return_value=self.assessment),
+                    patch("dependency_governance.verify_owner_identity"),
+                    patch("dependency_governance.has_exact_owner_approval", return_value=True),
+                    self.assertRaises(GitHubHttpError),
+                ):
+                    maybe_merge(self.api, self.owner, self.assessment, CONFIG, True)
+                self.api.put.assert_called_once()
+                self.api.get.assert_not_called()
+                self.api.post.assert_not_called()
+
+    def test_http_error_retains_status_and_exact_message(self) -> None:
+        api = GitHubApi("fixture-token", "o/r", 2)
+        error = urllib.error.HTTPError(
+            "https://api.github.com/repos/o/r/pulls/54/merge",
+            405, "fixture", {}, io.BytesIO(b'{"message":"Merge already in progress"}'),
+        )
+        with (
+            patch("dependency_governance.urllib.request.urlopen", side_effect=error) as urlopen,
+            self.assertRaises(GitHubHttpError) as caught,
+        ):
+            api.put("/pulls/54/merge", {"sha": self.head})
+        self.assertEqual(caught.exception.status, 405)
+        self.assertEqual(caught.exception.api_message, "Merge already in progress")
+        urlopen.assert_called_once()
 
 
 if __name__ == "__main__":
