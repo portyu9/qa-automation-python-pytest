@@ -1677,5 +1677,26 @@ class MergeCollisionTests(unittest.TestCase):
         urlopen.assert_called_once()
 
 
+
+class ProtectedGovernanceRefTests(unittest.TestCase):
+    def test_owner_authenticated_reconciliation_rejects_non_main_ref(self) -> None:
+        workflow = (Path(__file__).resolve().parents[1] / "workflows" / "dependency-governance.yml").read_text(
+            encoding="utf-8"
+        )
+        self.assertEqual(
+            workflow.split("\n  govern:\n", 1)[1].split("    runs-on:", 1)[0].strip(),
+            "\n".join(
+                (
+                    "name: govern-dependabot",
+                    "    if: >-",
+                    "      github.event_name != 'pull_request' &&",
+                    "      github.ref == 'refs/heads/main' &&",
+                    "      github.event.repository.default_branch == 'main'",
+                )
+            ),
+        )
+
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
