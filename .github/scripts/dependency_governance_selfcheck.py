@@ -604,6 +604,155 @@ class DependencyGovernanceTests(unittest.TestCase):
         request_dependabot_refresh(prior, stale, CONFIG)
         self.assertEqual(len(prior.comments), 3)
 
+
+    def _stale_refresh_fixture(self, published: bool = True) -> Assessment:
+        _, _, pull, commit = canonical_fixture()
+        return Assessment(
+            pull=pull, base_sha="c" * 40, files=[{"filename": "requirements.txt"}],
+            ecosystem="pip" if published else "github-actions",
+            provenance={
+                "eligible": False,
+                "reasons": ["PR is not rebased directly on the current base branch head"],
+                "commit": commit,
+                "state": "dependabot-plus-trusted-lock-publisher" if published else "signed",
+            },
+            metadata={"eligible": True, "reasons": [], "metadata": []},
+            semantic={"eligible": True, "reasons": [], "changes": []},
+            qualification=None,
+        )
+
+    def test_published_refresh_retry_is_head_bound_bounded_and_reactions_are_not_progress(self) -> None:
+        stale = self._stale_refresh_fixture()
+        start = datetime(2026, 12, 18, 12, tzinfo=timezone.utc)
+        lease = timedelta(minutes=CONFIG["nativeRefreshEscalationMinutes"])
+        owner = OwnerApi()
+        request_dependabot_refresh(owner, stale, CONFIG, observed_at=start)
+        owner.comments[1]["created_at"] = start.isoformat()
+        owner.comments[1]["reactions"] = {"+1": 1}
+        advanced = copy.deepcopy(stale)
+        object.__setattr__(advanced, "base_sha", "d" * 40)
+        request_dependabot_refresh(owner, advanced, CONFIG, observed_at=start + lease - timedelta(microseconds=1))
+        self.assertEqual(len(owner.comments), 2, "main advance must not create another receipt")
+        request_dependabot_refresh(owner, advanced, CONFIG, observed_at=start + lease)
+        self.assertEqual(len(owner.comments), 4)
+        self.assertIn(":recreate-retry -->", owner.comments[2]["body"])
+        self.assertNotIn("@dependabot", owner.comments[2]["body"])
+        self.assertEqual(owner.comments[3]["body"], "@dependabot recreate")
+        owner.comments[3]["created_at"] = (start + lease).isoformat()
+        request_dependabot_refresh(owner, advanced, CONFIG, observed_at=start + 2 * lease - timedelta(microseconds=1))
+        self.assertEqual(len(owner.comments), 4)
+        with self.assertRaisesRegex(GovernanceError, "native refresh exhausted"):
+            request_dependabot_refresh(owner, advanced, CONFIG, observed_at=start + 2 * lease)
+        self.assertEqual(len(owner.comments), 4, "no unbounded recreate loop")
+        advanced.pull["head"]["sha"] = "e" * 40
+        request_dependabot_refresh(owner, advanced, CONFIG, observed_at=start + 2 * lease)
+        self.assertEqual(len(owner.comments), 6, "new source starts its own lifecycle")
+
+    def test_refresh_pairs_legacy_commands_to_distinct_receipts_across_main_advances(self) -> None:
+        stale = self._stale_refresh_fixture()
+        start = datetime(2026, 12, 18, 12, tzinfo=timezone.utc)
+        lease = timedelta(minutes=CONFIG["nativeRefreshEscalationMinutes"])
+        owner = OwnerApi()
+        for index, base in enumerate(("c" * 40, "d" * 40)):
+            owner.post("/issues/54/comments", {"body":
+                "<!-- dependency-owner-refresh:v1:" + stale.pull["head"]["sha"]
+                + ":" + base + ":recreate -->\nLegacy exact-source receipt"})
+            owner.post("/issues/54/comments", {"body": "@dependabot recreate"})
+            owner.comments[-1]["created_at"] = (start + timedelta(minutes=index)).isoformat()
+        request_dependabot_refresh(owner, stale, CONFIG, observed_at=start + lease + timedelta(minutes=1))
+        self.assertEqual(len(owner.comments), 6)
+        self.assertIn(":recreate-retry -->", owner.comments[-2]["body"])
+        owner.comments[-1]["created_at"] = (start + lease + timedelta(minutes=1)).isoformat()
+        request_dependabot_refresh(owner, stale, CONFIG, observed_at=start + lease + timedelta(minutes=2))
+        self.assertEqual(len(owner.comments), 6)
+
+    def test_refresh_rebase_lease_survives_advancing_main_without_duplicate_rebase(self) -> None:
+        stale = self._stale_refresh_fixture(published=False)
+        start = datetime(2026, 12, 18, 12, tzinfo=timezone.utc)
+        lease = timedelta(minutes=CONFIG["nativeRefreshEscalationMinutes"])
+        owner = OwnerApi()
+        request_dependabot_refresh(owner, stale, CONFIG, observed_at=start)
+        owner.comments[1]["created_at"] = start.isoformat()
+        object.__setattr__(stale, "base_sha", "d" * 40)
+        request_dependabot_refresh(owner, stale, CONFIG, observed_at=start + lease)
+        self.assertEqual([item["body"] for item in owner.comments if item["body"].startswith("@")],
+                         ["@dependabot rebase", "@dependabot recreate"])
+
+    def test_refresh_retry_resumes_marker_only_write_without_duplicate_audit(self) -> None:
+        stale = self._stale_refresh_fixture()
+        start = datetime(2026, 12, 18, 12, tzinfo=timezone.utc)
+        lease = timedelta(minutes=CONFIG["nativeRefreshEscalationMinutes"])
+        class FailRetryOnce(OwnerApi):
+            fail_once = True
+            def post(self, path: str, payload: dict) -> dict:
+                if len(self.comments) == 3 and payload.get("body") == "@dependabot recreate" and self.fail_once:
+                    self.fail_once = False
+                    raise GovernanceError("interrupted native retry command")
+                return super().post(path, payload)
+        owner = FailRetryOnce()
+        request_dependabot_refresh(owner, stale, CONFIG, observed_at=start)
+        owner.comments[1]["created_at"] = start.isoformat()
+        with self.assertRaisesRegex(GovernanceError, "interrupted native retry"):
+            request_dependabot_refresh(owner, stale, CONFIG, observed_at=start + lease)
+        self.assertEqual(len(owner.comments), 3)
+        request_dependabot_refresh(owner, stale, CONFIG, observed_at=start + lease)
+        self.assertEqual(len(owner.comments), 4)
+        request_dependabot_refresh(owner, stale, CONFIG, observed_at=start + lease)
+        self.assertEqual(len(owner.comments), 4)
+
+    def test_refresh_rejects_duplicate_receipts_and_commands_without_extra_writes(self) -> None:
+        stale = self._stale_refresh_fixture()
+        owner = OwnerApi()
+        request_dependabot_refresh(owner, stale, CONFIG)
+        owner.post("/issues/54/comments", {"body": owner.comments[0]["body"]})
+        with self.assertRaisesRegex(GovernanceError, "ambiguous"):
+            request_dependabot_refresh(owner, stale, CONFIG)
+        self.assertEqual(len(owner.comments), 3)
+        owner = OwnerApi()
+        request_dependabot_refresh(owner, stale, CONFIG)
+        owner.post("/issues/54/comments", {"body": "@dependabot recreate"})
+        with self.assertRaisesRegex(GovernanceError, "standalone commands"):
+            request_dependabot_refresh(owner, stale, CONFIG)
+        self.assertEqual(len(owner.comments), 3)
+
+    def test_refresh_does_not_borrow_a_command_after_another_head_receipt(self) -> None:
+        stale = self._stale_refresh_fixture()
+        owner = OwnerApi()
+        request_dependabot_refresh(owner, stale, CONFIG)
+        owner.comments.pop()
+        owner.post("/issues/54/comments", {"body":
+            "<!-- dependency-owner-refresh:v1:" + "e" * 40 + ":" + stale.base_sha + ":recreate -->"})
+        owner.post("/issues/54/comments", {"body": "@dependabot recreate"})
+        with self.assertRaisesRegex(GovernanceError, "no attributable command"):
+            request_dependabot_refresh(owner, stale, CONFIG)
+        self.assertEqual(len(owner.comments), 3)
+
+    def test_refresh_forged_owner_app_receipts_cannot_authorize_retry(self) -> None:
+        stale = self._stale_refresh_fixture()
+        owner = OwnerApi()
+        request_dependabot_refresh(owner, stale, CONFIG)
+        owner.comments[0]["performed_via_github_app"] = {"id": 15368}
+        request_dependabot_refresh(owner, stale, CONFIG)
+        self.assertEqual(len(owner.comments), 4)
+        self.assertNotIn(":recreate-retry", owner.comments[-2]["body"])
+
+    def test_refresh_retry_requires_valid_execution_clock_and_grounded_history(self) -> None:
+        stale = self._stale_refresh_fixture()
+        start = datetime(2026, 12, 18, 12, tzinfo=timezone.utc)
+        lease = timedelta(minutes=CONFIG["nativeRefreshEscalationMinutes"])
+        for stamp in ("invalid", "2100-01-01T00:00:00Z", "2026-12-18T12:00:00"):
+            owner = OwnerApi()
+            request_dependabot_refresh(owner, stale, CONFIG, observed_at=start)
+            owner.comments[1]["created_at"] = stamp
+            request_dependabot_refresh(owner, stale, CONFIG, observed_at=start + lease)
+            self.assertEqual(len(owner.comments), 2)
+        owner = OwnerApi()
+        owner.post("/issues/54/comments", {"body":
+            "<!-- dependency-owner-refresh:v1:" + stale.pull["head"]["sha"]
+            + ":" + stale.base_sha + ":recreate-retry -->"})
+        with self.assertRaisesRegex(GovernanceError, "ungrounded"):
+            request_dependabot_refresh(owner, stale, CONFIG, observed_at=start)
+
     def test_version_comparison_treats_zero_minor_as_breaking_risk(self) -> None:
         self.assertEqual(compare_versions("7.0.1", "7.0.2"), "patch")
         self.assertEqual(compare_versions("7.0.1", "7.1.0"), "minor")

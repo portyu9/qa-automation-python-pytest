@@ -1584,7 +1584,7 @@ def request_dependabot_refresh(
     *,
     observed_at: datetime | None = None,
 ) -> bool:
-    """Bound stale signed Dependabot remediation to at most one owner-authenticated recreate."""
+    """Bound native refresh to the unchanged head, including one leased recreate retry."""
     stale_reason = "PR is not rebased directly on the current base branch head"
     if assessment.provenance.get("reasons") != [stale_reason]:
         return False
@@ -1595,11 +1595,13 @@ def request_dependabot_refresh(
         raise GovernanceError("Dependabot refresh observation clock must be timezone-aware")
     number = int(assessment.pull["number"])
     head_sha = str((assessment.pull.get("head") or {}).get("sha") or "")
+    if not re.fullmatch(r"[0-9a-f]{40}", head_sha) or not re.fullmatch(
+        r"[0-9a-f]{40}", assessment.base_sha
+    ):
+        raise GovernanceError("Dependabot refresh requires canonical head and base identities")
     published_pip = assessment.provenance.get("state") == "dependabot-plus-trusted-lock-publisher"
     comments = owner_api.paginate(f"/issues/{number}/comments")
-
-    def marker(command: str) -> str:
-        return f"{OWNER_REFRESH_MARKER}{head_sha}:{assessment.base_sha}:{command} -->"
+    lease = timedelta(minutes=config["nativeRefreshEscalationMinutes"])
 
     def owner_signed(item: dict[str, Any]) -> bool:
         user = item.get("user") or {}
@@ -1610,89 +1612,131 @@ def request_dependabot_refresh(
             and item.get("performed_via_github_app") is None
         )
 
-    def matching(command: str) -> list[dict[str, Any]]:
+    # Historical receipts may name different accepted-main commits for the
+    # SAME source head. Preserve those leases instead of starting over on every
+    # main advance. Bound a bare executable command by the next owner receipt
+    # (including a receipt for a different head), not by all later comments.
+    pattern = re.compile(
+        re.escape(OWNER_REFRESH_MARKER)
+        + r"([0-9a-f]{40}):([0-9a-f]{40}):(rebase|recreate|recreate-retry) -->"
+    )
+    receipts: list[tuple[dict[str, Any], str, str, str]] = []
+    subjects: set[tuple[str, str, str]] = set()
+    ids: set[int] = set()
+    for item in comments:
+        if not isinstance(item, dict) or not owner_signed(item):
+            continue
+        matches = pattern.findall(str(item.get("body") or ""))
+        if not matches:
+            continue
+        if len(matches) != 1 or type(item.get("id")) is not int or item["id"] <= 0:
+            raise GovernanceError("ambiguous owner-authenticated Dependabot refresh receipt")
+        identity = matches[0]
+        if identity in subjects or item["id"] in ids:
+            raise GovernanceError("ambiguous owner-authenticated Dependabot refresh markers")
+        subjects.add(identity)
+        ids.add(item["id"])
+        receipts.append((item, *identity))
+    receipts.sort(key=lambda record: record[0]["id"])
+
+    def matching(kind: str) -> list[dict[str, Any]]:
         return [
-            item for item in comments
-            if isinstance(item, dict)
-            and marker(command) in str(item.get("body") or "")
-            and owner_signed(item)
+            item for item, subject, _base, command in receipts
+            if subject == head_sha and command == kind
         ]
 
     def executable_comment(command: str, audit: dict[str, Any]) -> dict[str, Any] | None:
-        """Bind a *standalone* bot command to the prior exact-source audit receipt."""
-        audit_id = audit.get("id")
-        if type(audit_id) is not int or audit_id <= 0:
-            raise GovernanceError("Dependabot refresh marker lacks a valid GitHub comment ID")
+        audit_id = audit["id"]
+        next_ids = [item["id"] for item, *_ in receipts if item["id"] > audit_id]
+        next_id = min(next_ids) if next_ids else None
         candidates = [
             item for item in comments
-            if isinstance(item, dict)
-            and owner_signed(item)
+            if isinstance(item, dict) and owner_signed(item)
             and item.get("body") == f"@dependabot {command}"
-            and type(item.get("id")) is int
-            and item["id"] > audit_id
+            and type(item.get("id")) is int and item["id"] > audit_id
+            and (next_id is None or item["id"] < next_id)
         ]
         if len(candidates) > 1:
             raise GovernanceError("ambiguous owner-authenticated Dependabot standalone commands")
         return candidates[0] if candidates else None
 
-    rebases, recreates = matching("rebase"), matching("recreate")
-    if len(rebases) > 1 or len(recreates) > 1:
-        raise GovernanceError("ambiguous owner-authenticated Dependabot refresh markers")
-
     issue_path = f"/issues/{number}/comments"
 
     def ensure_command(command: str, audit: dict[str, Any]) -> dict[str, Any] | None:
-        """Recover marker-only partial writes, without replaying a recorded command."""
         existing = executable_comment(command, audit)
         if existing is None:
+            if any(item["id"] > audit["id"] for item, *_ in receipts):
+                raise GovernanceError("superseded native refresh receipt has no attributable command")
             owner_api.post(issue_path, {"body": f"@dependabot {command}"})
         return existing
 
-    # A derived lock-publisher commit must be discarded by native recreate;
-    # only an untouched signed source can safely receive the initial rebase.
-    command = "recreate" if published_pip else "rebase"
-    if command == "rebase" and rebases:
-        executed = ensure_command("rebase", rebases[0])
-        if executed is None:
-            # A partial write was repaired; the observation lease starts with
-            # the actual executable command, not the earlier audit receipt.
-            return True
-        raw = executed.get("created_at")
+    def issued_at(executed: dict[str, Any] | None) -> datetime | None:
+        raw = (executed or {}).get("created_at")
         try:
             issued = datetime.fromisoformat(raw.replace("Z", "+00:00")) if isinstance(raw, str) else None
         except ValueError:
             issued = None
         if issued is None or issued.tzinfo is None or now < issued.astimezone(timezone.utc):
-            return True
-        if now - issued.astimezone(timezone.utc) < timedelta(minutes=config["nativeRefreshEscalationMinutes"]):
-            return True
-        command = "recreate"
-    if (command == "recreate" and recreates) or (command == "rebase" and rebases):
-        ensure_command(command, (recreates if command == "recreate" else rebases)[0])
-        return True
+            return None
+        return issued.astimezone(timezone.utc)
 
-    purpose = (
-        "This published pip PR contains a derived trusted publisher lock commit; native recreate "
-        "must restart from an untouched signed Dependabot source and regenerate all interpreter locks."
-        if published_pip else
-        "This stale signed Dependabot source requires regeneration on accepted main. Native "
-        "recreate is permitted only after a verified rebase lease expired without a new head."
-    )
-    # Metadata must NOT share the executable comment. A combined command plus
-    # tracking HTML/text is silently ignored by Dependabot; a bare standalone
-    # command is acknowledged by the bot. Persist the marker first so a
-    # mid-flight failure can be recovered without repeated audit receipts.
-    owner_api.post(
-        issue_path,
-        {"body": (
-            f"{marker(command)}\n"
+    def publish(kind: str) -> None:
+        command = "recreate" if kind == "recreate-retry" else kind
+        purpose = (
+            "One bounded retry of an ignored native recreate for this unchanged head; "
+            "no further command is permitted after its lease expires."
+            if kind == "recreate-retry" else
+            "This published pip PR contains a derived trusted publisher lock commit; native recreate "
+            "must restart from an untouched signed Dependabot source and regenerate all interpreter locks."
+            if published_pip else
+            "This stale signed Dependabot source requires regeneration on accepted main. Native "
+            "recreate is permitted only after a verified rebase lease expired without a new head."
+        )
+        # Keep audit text separate: Dependabot executes only the bare command.
+        # Persist the receipt first so a marker-only interrupted write resumes.
+        owner_api.post(issue_path, {"body": (
+            f"{OWNER_REFRESH_MARKER}{head_sha}:{assessment.base_sha}:{kind} -->\n"
             f"{purpose} Every replacement requires new signed provenance and exact-head CI, "
             "extended, security, docs and owner approval. No ref mutation or gate bypass."
-        )},
-    )
-    owner_api.post(issue_path, {"body": f"@dependabot {command}"})
-    return True
+        )})
+        owner_api.post(issue_path, {"body": f"@dependabot {command}"})
 
+    rebases, recreates, retries = matching("rebase"), matching("recreate"), matching("recreate-retry")
+    if len(retries) > 1 or (retries and not recreates):
+        raise GovernanceError("ambiguous or ungrounded native recreate retry")
+    if retries:
+        executed = ensure_command("recreate", retries[0])
+        issued = issued_at(executed)
+        if issued is not None and now - issued >= lease:
+            raise GovernanceError(
+                f"native refresh exhausted for PR #{number} at unchanged head {head_sha}; "
+                "bounded recreate retry produced no new signed source; refusing false success"
+            )
+        return True
+    if recreates:
+        # Validate all legacy receipts independently, but never replay commands
+        # just because main moved. Acknowledgement reactions are not progress.
+        issued_times: list[datetime] = []
+        for audit in recreates:
+            issued = issued_at(ensure_command("recreate", audit))
+            if issued is None:
+                return True
+            issued_times.append(issued)
+        if now - max(issued_times) >= lease:
+            publish("recreate-retry")
+        return True
+    if not published_pip and rebases:
+        issued_times = []
+        for audit in rebases:
+            issued = issued_at(ensure_command("rebase", audit))
+            if issued is None:
+                return True
+            issued_times.append(issued)
+        if now - min(issued_times) >= lease:
+            publish("recreate")
+        return True
+    publish("recreate" if published_pip else "rebase")
+    return True
 
 
 def _qualification_dispatch_payload(
@@ -2045,7 +2089,15 @@ def process_pull(
     if user.get("login") != config["botLogin"] or user.get("id") != config["botUserId"]:
         return {"skipped": True, "reason": "not canonical Dependabot", "merged": False}
 
-    request_dependabot_refresh(owner_api, assessment, config)
+    try:
+        request_dependabot_refresh(owner_api, assessment, config)
+    except GovernanceError as exc:
+        upsert_comment(
+            api, number, config["statusCommentMarker"],
+            render_comment(assessment, config)
+            + "\n\n### Native refresh failed closed\n\n" + str(exc) + "\n",
+        )
+        raise
     qualification_dispatches = request_exact_head_qualification_dispatches(
         api, assessment, config
     )
