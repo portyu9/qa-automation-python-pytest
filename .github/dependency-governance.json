@@ -67,7 +67,8 @@
     ".github/scripts/validate_codeql_sarif_selfcheck.py",
     ".github/scripts/validate_security_stack.py",
     ".github/scripts/validate_security_evidence.py",
-    ".github/dependabot.yml"
+    ".github/dependabot.yml",
+    ".github/scripts/validate_scanner_updates.py"
   ],
   "ecosystems": {
     "pip": {

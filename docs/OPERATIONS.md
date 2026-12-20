@@ -209,3 +209,13 @@ The compatibility manifest and generated locks have different jobs: `requirement
 - [`../contract/openapi.yaml`](../contract/openapi.yaml) — version-controlled executable API contract.
 
 The framework should evolve by making test intent clearer, dependencies more explicit, failures more attributable, and retained evidence safer. New abstraction is justified only when it enforces a durable engineering policy or removes a demonstrated source of ambiguity.
+
+## Scanner currency and queued governance
+
+Native GitHub Actions discovery checks every calendar day at 09:00 America/New_York. The ordinary three-day version-update cooldown remains in force except for the exact `github/codeql-action/*` scanner family. Faster discovery does not waive immutable pins, bot provenance, owner authorization, current-head CI, generated-lock validation or post-merge proof.
+
+The scanner-policy guard runs in required security and read-only governance checks and is manual-review protected. It rejects stale, mutable or mismatched scanner references; hidden or duplicate policy mappings; disabled or redirected discovery; broad cooldown exemptions; and weekday-only schedules. A future immutable scanner version is allowed above the reviewed minimum safety floor.
+
+Governance retains its accepted ordinary and publisher reconciliation group keys. The lock publisher retains its exact per-source-branch key. Both now use native `queue: max` with noncanceling execution, so a waiting valid wake is not replaced by a later no-op. GitHub's queue is bounded to 100 pending runs; independent schedules and fresh source/provenance checks remain necessary. The read-only lock compiler intentionally continues to cancel stale validation candidates. Its compiler, artifacts, publication authority, lock bytes and digest contract are unchanged.
+
+Native Dependency Review remains an independent coverage boundary. An administrative HTTP 403 refusal is not repaired by scanner upgrades or successful repository-wide audits and is tracked separately in the cross-repository exceptions.
